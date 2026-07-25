@@ -29,7 +29,7 @@
 **Homebrew**
 
 ```sh
-brew tap GarroshIcecream/tap
+brew tap GarroshIcecream/guma
 brew install guma
 ```
 
