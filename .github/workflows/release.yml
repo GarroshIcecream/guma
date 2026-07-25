@@ -1,0 +1,47 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build both architectures
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - name: Make a universal binary
+        run: |
+          mkdir -p dist
+          lipo -create -output dist/guma \
+            target/aarch64-apple-darwin/release/guma \
+            target/x86_64-apple-darwin/release/guma
+          lipo -info dist/guma
+          tar -czf "guma-${GITHUB_REF_NAME}-macos-universal.tar.gz" -C dist guma
+          shasum -a 256 "guma-${GITHUB_REF_NAME}-macos-universal.tar.gz" \
+            | tee "guma-${GITHUB_REF_NAME}-macos-universal.tar.gz.sha256"
+
+      - name: Checksum of the source tarball, for the Homebrew formula
+        run: |
+          curl -sL "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz" \
+            | shasum -a 256 | tee source-tarball.sha256
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            guma-*-macos-universal.tar.gz
+            guma-*-macos-universal.tar.gz.sha256
+            source-tarball.sha256
+          generate_release_notes: true
