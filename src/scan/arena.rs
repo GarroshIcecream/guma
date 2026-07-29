@@ -23,6 +23,14 @@ pub struct NodeFlags {
     pub other_device: bool,
 }
 
+/// One entry in the tree.
+///
+/// Eighty bytes, plus its name's allocation, plus — for a directory — a
+/// `Box<[NodeId]>` holding its children. A full data volume comes to some 4.4
+/// million entries, which is around 350 MB of nodes alone: affordable for a
+/// tool that runs once and exits, but worth knowing before adding a field here,
+/// because every byte of it is paid four million times over. Anything that can
+/// be derived from the arena on demand belongs in the caller, not in here.
 #[derive(Debug)]
 pub struct Node {
     pub name: Box<str>,

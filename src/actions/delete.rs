@@ -1,12 +1,20 @@
 //! Guarded deletion.
 //!
-//! Three independent guards stand between a keypress and a lost file:
+//! Deletion here is permanent. The Trash was tried and does not fit the job:
+//! it sits on the same volume, so nothing is freed by moving something into it,
+//! and reaching it on macOS costs either a Finder Automation prompt or the
+//! "Put Back" entry that was the only reason to want it.
 //!
-//! 1. Nothing is ever `unlink`ed — items go to the Trash and stay recoverable.
-//! 2. A denylist hard-refuses paths that macOS needs to boot.
-//! 3. The caller must have collected a typed confirmation (enforced by the UI).
+//! What stands between a keypress and a lost file instead:
 //!
-//! Only the first two live here. The third is [`crate::ui::confirm`].
+//! 1. A denylist hard-refuses paths that macOS needs to boot, and a second list
+//!    refuses the container directories — `/Users`, `/Library`, `/opt` — that a
+//!    retargeting bug would otherwise reach.
+//! 2. Paths are resolved before judgement, so `..` and a symlinked ancestor
+//!    cannot be used to walk into a protected location.
+//! 3. The caller must have collected a typed confirmation, enforced by the UI.
+//!
+//! Only the first two live here. The third is [`crate::ui::app::Confirm`].
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -34,7 +42,7 @@ const EXEMPT: &[&str] = &["/usr/local"];
 /// Their contents are fair game — removing one application, one Homebrew
 /// formula, one user's cache is ordinary work. Removing the directory that
 /// holds all of them is not, and a bug that retargets a deletion should hit
-/// this wall rather than the Trash.
+/// this wall rather than the filesystem.
 const NEVER_WHOLE: &[&str] = &[
     "/",
     "/System/Volumes/Data",
@@ -95,7 +103,7 @@ pub fn resolve(path: &Path) -> Result<PathBuf, Refusal> {
     Ok(crate::fs::paths::strip_data_volume(resolved))
 }
 
-/// Decide whether `path` may be trashed. Returns the resolved path on success.
+/// Decide whether `path` may be deleted. Returns the resolved path on success.
 pub fn check_deletable(path: &Path) -> Result<PathBuf, Refusal> {
     let resolved = resolve(path)?;
 
@@ -118,14 +126,41 @@ pub fn check_deletable(path: &Path) -> Result<PathBuf, Refusal> {
     Ok(resolved)
 }
 
-/// Move `path` to the Trash after checking it against the denylist.
+/// Delete `path` for good, after checking it against the denylist.
 ///
-/// Deliberately routed through `NSFileManager` rather than `unlink`, so a
-/// mistake is one Finder "Put Back" away from being undone.
-pub fn move_to_trash(path: &Path) -> Result<PathBuf, String> {
+/// Not the Trash, for two reasons. `~/.Trash` is on the same volume, so moving
+/// something there frees nothing — a tool whose whole job is to hand disk space
+/// back cannot report bytes it has only relocated. And the macOS Trash is
+/// reached either through an `osascript` call to the Finder, which needs
+/// Automation permission and blocks on a system dialog, or through
+/// `NSFileManager`, which loses "Put Back" anyway. What is left is honest
+/// removal, guarded by the denylist above and by a typed confirmation.
+///
+/// Directories go recursively; a symlink is unlinked rather than followed, so
+/// deleting a link never reaches what it points at.
+pub fn delete_permanently(path: &Path) -> Result<PathBuf, String> {
     let resolved = check_deletable(path).map_err(|refusal| refusal.to_string())?;
-    ::trash::delete(&resolved).map_err(|e| format!("could not trash: {e}"))?;
+
+    // symlink_metadata, not metadata: a symlink to a directory must be removed
+    // as a link. `remove_dir_all` on one would refuse, and following it would
+    // delete a tree the user never pointed at.
+    let about = std::fs::symlink_metadata(&resolved)
+        .map_err(|why| format!("could not read {}: {why}", display_of(&resolved)))?;
+
+    let outcome = if about.is_dir() {
+        std::fs::remove_dir_all(&resolved)
+    } else {
+        std::fs::remove_file(&resolved)
+    };
+    outcome.map_err(|why| format!("could not delete {}: {why}", display_of(&resolved)))?;
     Ok(resolved)
+}
+
+/// The last component, which is what a one-line error has room for.
+fn display_of(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 #[cfg(test)]
@@ -174,7 +209,7 @@ mod tests {
     fn wholesale_deletion_of_a_top_level_tree_is_refused() {
         // Individual things inside these are fair game; the directories
         // themselves never are. A bug that retargets a deletion should hit this
-        // wall rather than the Trash.
+        // wall rather than the filesystem.
         for path in ["/Users", "/Applications", "/Library", "/opt", "/usr/local"] {
             assert_eq!(
                 check_deletable(Path::new(path)),
@@ -275,12 +310,12 @@ mod tests {
     }
 
     #[test]
-    fn trashing_removes_the_item_from_its_original_location() {
+    fn deleting_removes_the_item_from_its_original_location() {
         let dir = tempfile::tempdir().unwrap();
         let victim = dir.path().join("expendable.txt");
         std::fs::write(&victim, b"delete me").unwrap();
 
-        move_to_trash(&victim).expect("trashing an ordinary temp file should succeed");
+        delete_permanently(&victim).expect("deleting an ordinary temp file should succeed");
 
         assert!(
             !victim.exists(),
@@ -289,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn trashing_through_a_data_volume_path_removes_the_real_file() {
+    fn deleting_through_a_data_volume_path_removes_the_real_file() {
         let dir = tempfile::tempdir().unwrap();
         let victim = dir.path().join("expendable.txt");
         std::fs::write(&victim, b"delete me").unwrap();
@@ -298,19 +333,57 @@ mod tests {
         let via_data_volume =
             PathBuf::from("/System/Volumes/Data").join(canonical.strip_prefix("/").unwrap());
 
-        move_to_trash(&via_data_volume).expect("the normalised path must still name the file");
+        delete_permanently(&via_data_volume).expect("the normalised path must still name the file");
 
         assert!(!canonical.exists());
     }
 
     #[test]
-    fn trashing_a_protected_path_fails_without_touching_it() {
-        let result = move_to_trash(Path::new("/usr/bin/env"));
+    fn deleting_a_protected_path_fails_without_touching_it() {
+        let result = delete_permanently(Path::new("/usr/bin/env"));
 
         assert!(result.is_err());
         assert!(
             Path::new("/usr/bin/env").exists(),
             "the guard must run before any filesystem action"
         );
+    }
+
+    #[test]
+    fn a_directory_goes_with_everything_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(target.join("debug/deps")).unwrap();
+        std::fs::write(target.join("debug/deps/lib.rlib"), vec![b'x'; 4096]).unwrap();
+
+        delete_permanently(&target).expect("build output is exactly what this is for");
+
+        assert!(!target.exists(), "the whole tree, not just the empty parts");
+    }
+
+    #[test]
+    fn a_symlink_is_unlinked_without_reaching_what_it_points_at() {
+        // The one case where recursion would be a disaster: the tool must never
+        // delete a tree the user did not point at.
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("keep.txt"), b"keep me").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        delete_permanently(&link).expect("a symlink is deletable");
+
+        assert!(!link.exists(), "the link is gone");
+        assert!(real.join("keep.txt").exists(), "its target is untouched");
+    }
+
+    #[test]
+    fn a_missing_path_is_reported_rather_than_claimed_as_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let result = delete_permanently(&dir.path().join("never-existed"));
+
+        assert!(result.is_err(), "got {result:?}");
     }
 }

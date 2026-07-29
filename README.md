@@ -12,14 +12,14 @@
 │46.2G scanned · volume 361.2G used · 108.9G free                            │
 │373.8G of 494.4G used on disk · 120.6G free                                 │
 ╰────────────────────────────────────────────────────────────────────────────╯
-╭ . · by size ───────────────────────────────────────────────────────────────╮
-│▍    11.3G   25%  ██████████████████    0d  Homebrew/                       │
-│      5.3G   11%  ████████▍░░░░░░░░░    0d  pip/                            │
-│      3.5G    8%  █████▋░░░░░░░░░░░░    0d  com.spotify.client/             │
-│      3.3G    7%  █████▎░░░░░░░░░░░░   3mo  Yarn/                           │
-│      2.7G    6%  ████▍░░░░░░░░░░░░░   8mo  com.docker.docker/              │
+╭ . · by size ↓ ─────────────────────────────────────────────────────────────╮
+│▍    11.3G   25%  ▋▋▋▋▋▋▋▋▋▋▋▋▋▋▋▋▋▋    0d  Homebrew/                       │
+│      5.3G   11%  ▋▋▋▋▋▋▋▋▎▎▎▎▎▎▎▎▎▎    0d  pip/                            │
+│      3.5G    8%  ▋▋▋▋▋▋▎▎▎▎▎▎▎▎▎▎▎▎    0d  com.spotify.client/             │
+│      3.3G    7%  ▋▋▋▋▋▎▎▎▎▎▎▎▎▎▎▎▎▎   3mo  Yarn/                           │
+│      2.7G    6%  ▋▋▋▋▎▎▎▎▎▎▎▎▎▎▎▎▎▎   8mo  com.docker.docker/              │
 ╰────────────────────────────────────────────────────────────────────────────╯
- ↵ enter  ⌫ up  d trash  space mark  s sort  r rescan  c reclaim  q quit
+ ? keys  ↵ enter  ⌫ up  space mark  d delete  y copy  o finder  s sort
 ```
 
 
@@ -49,8 +49,8 @@ cargo build --release
 ```
 
 Requires macOS and Rust 1.88 or later. There is no Linux or Windows build: the
-scanner is built on `getattrlistbulk(2)`, APFS firmlink semantics and
-`NSFileManager` trashing, none of which have a portable equivalent.
+scanner is built on `getattrlistbulk(2)` and APFS firmlink semantics, neither of
+which has a portable equivalent.
 
 ## Usage
 
@@ -61,55 +61,123 @@ guma /System/Volumes/Data   # scan the whole data volume
 guma --reclaim              # open straight into reclaimable locations
 guma --min-size 100M        # hide the long tail
 guma --print --top 30 /opt  # a report, no interface
+guma --print --reclaim      # a reclaim report, for a script or a log
+guma --json > scan.json     # an ncdu-compatible export
+guma --save last-week.snap  # keep this scan to compare against later
+guma --diff last-week.snap  # what has grown since that scan
 guma --help                 # options, examples and the key reference
 ```
 
 
 | Key     |                               |
 | ------- | ----------------------------- |
+| `?`     | every key, in an overlay      |
 | `↵`     | descend into a directory      |
 | `⌫`     | go back up                    |
+| `j` `k` | down, up (`↓` `↑` also work)  |
+| `g` `G` | first row, last row           |
+| `pgdn` `pgup` | a paneful at a time     |
 | `space` | mark (`m` also works)         |
-| `d`     | move to the Trash             |
+| `esc`   | clear the filter, then the marks |
+| `d`     | delete for good               |
+| `ctrl+d`| delete for good, no prompt    |
+| `y`     | copy the path to the clipboard|
+| `o`     | reveal it in the Finder       |
 | `s`     | cycle sort: size → name → age |
+| `S`     | reverse the sort              |
 | `r`     | rescan                        |
 | `c`     | known reclaimable locations   |
 | `/`     | filter                        |
 | `q`     | quit                          |
 
+`home` and `end` are `g` and `G`; the movement keys mean the same thing in the
+reclaim list as they do in the tree. The footer shows as many of these as the
+terminal is wide enough to hold, worst-guessable first, and `?` opens the rest.
+
 
 `d` acts on the marked set when there is one, otherwise on whatever the focused
-pane's cursor is on. A batch asks you to type `delete`; a single item asks for
-its own name. Deleting discounts the freed bytes from every parent total
-straight away, so the tree stays honest without a rescan.
+pane's cursor is on. Every deletion asks you to type `delete`, one item or
+twenty; `ctrl+d` deletes the same targets with no prompt at all, for when you
+have stopped needing to be asked. Both consult the same denylist, so protected
+locations are refused either way. Deleting discounts the freed bytes from every
+parent total straight away, so the tree stays honest without a rescan.
+
+Deletion is permanent, and deliberately so: `~/.Trash` is on the same volume, so
+moving 18 GB of build output there frees nothing — guma lists the Trash itself as
+one of the places your disk went. It also runs on a worker thread, so removing a
+`target` directory with two hundred thousand files in it leaves the interface
+drawing and the footer counting rather than frozen.
 
 For a whole-volume scan, grant your terminal **Full Disk Access** in System
 Settings → Privacy & Security. Without it macOS hides whole subtrees; guma says
 so on startup and keeps a live count of denied directories in the header, so a
 total that is too low never looks authoritative.
 
+## What changed since last week
+
+"What is big" is the question guma answers on its own. "What *got* big" is
+usually the one being asked — a disk that was fine last month is not fine now,
+and the thing that changed is a much shorter list than the thing that is large.
+A whole-volume walk takes seconds, so the only missing piece is somewhere to put
+the previous answer:
+
+```sh
+guma --save ~/.guma/monday.snap ~   # on Monday
+guma --diff ~/.guma/monday.snap ~   # on Friday
+```
+
+```
+/Users/adam · 3 changed of 4,182 directories
+      +9.0G  carvago/guma/target                           was 3.0G
+      +9.0G  carvago/guma                                  was 3.1G
+      +2.5G  Library/Caches/ms-playwright                  new
+```
+
+Both the directory and its parent are listed, which is not double-counting: it
+is how you follow the growth down to whatever caused it. Snapshots record
+directories at or above 1 MB (or `--min-size`), which keeps a home directory to a
+few hundred kilobytes rather than tens of megabytes — a file that grew shows up
+as its directory growing.
+
+`--json` writes the whole tree in **ncdu's** export format rather than one of
+guma's own, so anything that already reads ncdu exports can read a guma scan.
+One caveat: ncdu distinguishes apparent length from blocks occupied, and guma
+only ever asks the filesystem for the second, so both of its size fields carry
+the allocated figure. For a sparse file that means ncdu shows its real footprint
+under both headings instead of the apparent length guma never read.
+
 ## What it does
 
 **Finds what is reclaimable, and how to reclaim it.** `c` matches the tree
 against a table of known locations. On the machine this was written for, it
-finds 110 GB across 20 places:
+finds 135 GB across 31 places:
 
 ```
-╭ reclaimable · 110.6G in 20 places ─────────────────────────────────────────╮
-│▍    21.7G  Next.js build output ×4    safe to trash                        │
-│     14.4G  node_modules ×1656         safe to trash                        │
+╭ reclaimable · 135.4G in 31 places ─────────────────────────────────────────╮
+│▍    19.3G  Rust build output ×16      safe to delete                        │
+│     16.8G  node_modules ×1661         safe to delete                        │
+│     13.6G  Python virtualenv ×26      safe to delete                        │
 │     12.8G  Intel Homebrew prefix      check it is unused, then remove it   │
-│     12.4G  leftover macOS installer   safe to trash                        │
-│     11.3G  Homebrew downloads         brew cleanup -s                      │
+│     12.4G  leftover macOS installer   safe to delete                        │
+│     11.4G  Homebrew downloads         brew cleanup -s                      │
 │     11.0G  Docker virtual disk        Docker Desktop → resize disk image   │
 │      6.7G  ollama models              ollama list, then ollama rm <model>  │
+│      6.1G  rustup toolchains          rustup toolchain uninstall <name>    │
 ╰────────────────────────────────────────────────────────────────────────────╯
 ```
 
+The top three only appear because a directory's *name* is not what identifies
+it. `target`, `build`, `.venv`, `Pods` and `vendor/bundle` mean different things
+in different projects, so guma requires the context to agree before it will
+offer one: a `target` beside a `Cargo.toml` is Rust build output, a `target`
+full of somebody's data is not, and a `.venv` has to contain a `pyvenv.cfg`.
+The unqualified directory is still walked *through*, so rejecting it never hides
+what is inside it.
+
 The right-hand column is the point. Size alone doesn't tell you whether taking
-the space back is safe, and for several of the biggest wins it isn't — trashing
+the space back is safe, and for several of the biggest wins it isn't — deleting
 Docker's virtual disk destroys your containers. Recipes that need their owner's
-command say so and **refuse to be marked for the Trash**, so a delete batch can
+command say so and **refuse to be marked for deletion**, so a delete batch can
 only ever contain things that are genuinely safe.
 
 **Reports what is really on disk.** Allocated blocks rather than apparent size,
@@ -120,11 +188,13 @@ and shown rather than silently totalled as zero.
 **Shows age.** Every row carries how long ago anything beneath it was touched, so
 a cache untouched for eight months stands out from one written this morning.
 
-**Deletes carefully.** Items go to the Trash via `NSFileManager`, never
-`unlink`. A denylist hard-refuses `/System`, `/bin`, `/sbin`, `/usr` (except
-`/usr/local`), `/Library/Apple` and `/private/var/db`, and refuses to remove
-`/Users`, `/Applications`, `/Library`, `/opt` or `/usr/local` wholesale. The
-confirmation makes you type before it will act.
+**Deletes carefully, and for real.** No Trash: the bytes are gone, which is the
+only way the freed figure it reports can be true. What stands in the way instead
+is a denylist that hard-refuses `/System`, `/bin`, `/sbin`, `/usr` (except
+`/usr/local`), `/Library/Apple` and `/private/var/db`, refuses to remove
+`/Users`, `/Applications`, `/Library`, `/opt` or `/usr/local` wholesale, resolves
+`..` and symlinked ancestors before judging a path, unlinks a symlink rather than
+following it, and makes you type `delete` before any of it happens.
 
 ## Why not `du`
 
