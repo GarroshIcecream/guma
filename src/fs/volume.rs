@@ -4,6 +4,8 @@ use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Volume {
@@ -127,22 +129,64 @@ const HELPER_MOUNTS: &[&str] = &[
 /// `ATTR_VOL_SPACEUSED` ever matches it.
 fn volume_group_used(device: &str) -> Option<u64> {
     let prefix = container_prefix(device)?;
-    let mounts = mounted_filesystems()?;
 
     let mut total = 0u64;
-    for mount in &mounts {
-        if !c_str(&mount.f_mntfromname).starts_with(&prefix) {
-            continue;
-        }
-        let path = c_str(&mount.f_mntonname);
-        if HELPER_MOUNTS.contains(&path.as_str()) {
-            continue;
-        }
-        if let Ok(record) = volume_record(Path::new(&path)) {
+    for mount in group_mounts(&prefix)? {
+        if let Ok(record) = volume_record(&mount) {
             total += record.used;
         }
     }
     (total > 0).then_some(total)
+}
+
+/// The volume group's mount points, as last enumerated.
+struct Group {
+    /// The container these were collected for, so a query about a different
+    /// disk is never answered from this one.
+    prefix: String,
+    mounts: Vec<PathBuf>,
+    read_at: Instant,
+}
+
+/// How long the container's list of volumes is trusted before it is enumerated
+/// again.
+///
+/// What changes every second is the figures, not which volumes they are summed
+/// over: a Mac's boot container holds the same system and data volume from boot
+/// to shutdown. Re-reading the mount table for every refresh cost a `getfsstat`
+/// and a `String` per mounted filesystem on the thread that draws frames, to
+/// arrive at the same four paths each time. Mounting something into the
+/// container is rare, and when it happens the total simply catches up.
+const GROUP_TTL: Duration = Duration::from_secs(30);
+
+static GROUP: Mutex<Option<Group>> = Mutex::new(None);
+
+/// Every volume in the container `prefix` names, minus the helpers.
+///
+/// Cached for [`GROUP_TTL`]; see there for why that is safe.
+fn group_mounts(prefix: &str) -> Option<Vec<PathBuf>> {
+    let mut cached = GROUP.lock().ok()?;
+    if let Some(group) = cached.as_ref()
+        && group.prefix == prefix
+        && group.read_at.elapsed() < GROUP_TTL
+    {
+        return Some(group.mounts.clone());
+    }
+
+    let mounts: Vec<PathBuf> = mounted_filesystems()?
+        .iter()
+        .filter(|mount| c_str(&mount.f_mntfromname).starts_with(prefix))
+        .map(|mount| c_str(&mount.f_mntonname))
+        .filter(|path| !HELPER_MOUNTS.contains(&path.as_str()))
+        .map(PathBuf::from)
+        .collect();
+
+    *cached = Some(Group {
+        prefix: prefix.to_string(),
+        mounts: mounts.clone(),
+        read_at: Instant::now(),
+    });
+    Some(mounts)
 }
 
 /// Where every filesystem is mounted.
@@ -307,6 +351,28 @@ mod tests {
             volume.container_used_bytes + volume.container_free_bytes(),
             volume.total_bytes,
             "the Storage pane shows used + free = capacity"
+        );
+    }
+
+    #[test]
+    fn the_volume_group_is_the_container_minus_its_helpers() {
+        let (_, device) = mount_of(Path::new("/")).unwrap();
+        let prefix = container_prefix(&device).unwrap();
+
+        let first = group_mounts(&prefix).unwrap();
+        // The second call is answered from the cache; it has to describe the
+        // same disk, or the figures would jump between refreshes.
+        let second = group_mounts(&prefix).unwrap();
+
+        assert_eq!(first, second);
+        assert!(first.contains(&PathBuf::from("/")), "got {first:?}");
+        assert!(
+            first.contains(&PathBuf::from("/System/Volumes/Data")),
+            "the data volume is half of what the Storage pane counts: {first:?}"
+        );
+        assert!(
+            !first.contains(&PathBuf::from("/System/Volumes/Preboot")),
+            "helper volumes share the container but are not part of the group: {first:?}"
         );
     }
 

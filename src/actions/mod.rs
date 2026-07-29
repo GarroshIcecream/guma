@@ -1,3 +1,5 @@
-pub mod trash;
+pub mod delete;
+pub mod reveal;
 
-pub use trash::{Refusal, check_deletable, move_to_trash};
+pub use delete::{Refusal, check_deletable, delete_permanently};
+pub use reveal::{copy_to_clipboard, display_path, reveal_in_finder};

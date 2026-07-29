@@ -84,6 +84,27 @@ pub fn heat(share: f64) -> Color {
     }
 }
 
+/// `colour` faded `weight` of the way toward `ground`.
+///
+/// What an unfilled bar segment is painted with: the same hue as the filled part
+/// rather than a neutral grey, so the empty half of a bar still says which entry
+/// it belongs to and the whole column stays one object. Blending toward the
+/// background of the row it sits on rather than a fixed colour, because the row
+/// under the cursor has a lighter ground and a tint mixed for the darker one
+/// disappears into it.
+///
+/// Anything that is not a plain RGB colour is returned unchanged: there is
+/// nothing to interpolate through a terminal's palette index, and guessing would
+/// be worse than leaving it alone.
+pub fn mix(colour: Color, ground: Color, weight: f64) -> Color {
+    let (Color::Rgb(r, g, b), Color::Rgb(gr, gg, gb)) = (colour, ground) else {
+        return colour;
+    };
+    let weight = weight.clamp(0.0, 1.0);
+    let blend = |from: u8, to: u8| (from as f64 * weight + to as f64 * (1.0 - weight)) as u8;
+    Color::Rgb(blend(r, gr), blend(g, gg), blend(b, gb))
+}
+
 /// The scan's activity indicator.
 ///
 /// Driven by the scan's own clock, which freezes on completion — so the spinner

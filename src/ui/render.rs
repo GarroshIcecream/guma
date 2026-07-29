@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Rect, Size};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
@@ -39,22 +39,34 @@ const MAX_BAR_WIDTH: usize = 18;
 /// Narrower than this and the age column costs more than it earns.
 const MIN_WIDTH_FOR_AGE: usize = 66;
 
-pub fn draw(frame: &mut Frame, app: &App) {
-    let area = frame.area();
+/// How much of an entry's own colour an unlit bar segment keeps.
+///
+/// Enough to read as the same hue and to stay visible against both row
+/// backgrounds; little enough that eighteen unlit segments never compete with
+/// the lit ones for attention in a full screen of rows.
+const UNLIT_SEGMENT_WEIGHT: f64 = 0.32;
 
-    // Paint the ground first. The heat ramp is chosen against this exact
-    // background, so the interface supplies it rather than inheriting whatever
-    // the terminal happens to use.
-    frame.render_widget(Block::default().style(theme::base()), area);
+/// Where each part of the interface goes on a terminal of a given size.
+struct Panes {
+    header: Rect,
+    list: Rect,
+    /// Dropped on terminals too short to spare the rows.
+    biggest: Option<Rect>,
+    footer: Rect,
+}
 
+/// Divide the terminal up. `None` when nothing meaningful fits.
+///
+/// Its own function because the app has to know how tall the list pane is —
+/// a page key moves by whatever the pane can show — and working that out twice
+/// is how the two ends come to disagree about what a page is.
+fn panes(area: Rect) -> Option<Panes> {
     if area.height < 3 || area.width < 8 {
-        // Nothing meaningful fits; say so rather than draw a broken layout.
-        frame.render_widget(Paragraph::new("too small").style(theme::chrome()), area);
-        return;
+        return None;
     }
 
-    let show_top_pane = area.height >= MIN_HEIGHT_FOR_TOP_PANE;
-    let constraints = if show_top_pane {
+    let show_biggest = area.height >= MIN_HEIGHT_FOR_TOP_PANE;
+    let constraints = if show_biggest {
         vec![
             Constraint::Length(HEADER_HEIGHT),
             Constraint::Min(3),
@@ -73,18 +85,66 @@ pub fn draw(frame: &mut Frame, app: &App) {
         .constraints(constraints)
         .split(area);
 
-    draw_header(frame, app, chunks[0]);
-    match app.view {
-        View::Tree => draw_tree(frame, app, chunks[1]),
-        View::Reclaim => draw_reclaim(frame, app, chunks[1]),
-    }
-    if show_top_pane {
-        draw_biggest(frame, app, chunks[2]);
-        draw_footer(frame, app, chunks[3]);
+    Some(if show_biggest {
+        Panes {
+            header: chunks[0],
+            list: chunks[1],
+            biggest: Some(chunks[2]),
+            footer: chunks[3],
+        }
     } else {
-        draw_footer(frame, app, chunks[2]);
-    }
+        Panes {
+            header: chunks[0],
+            list: chunks[1],
+            biggest: None,
+            footer: chunks[2],
+        }
+    })
+}
 
+/// Rows the list pane can show on a terminal this size.
+///
+/// The figure the app scrolls and pages by; [`crate::ui::app::App::set_viewport`]
+/// takes it once a frame.
+pub fn visible_rows(size: Size) -> usize {
+    let area = Rect::new(0, 0, size.width, size.height);
+    panes(area).map_or(0, |panes| list_rows(panes.list))
+}
+
+/// Content rows inside a bordered list pane.
+fn list_rows(area: Rect) -> usize {
+    area.height.saturating_sub(2) as usize
+}
+
+pub fn draw(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+
+    // Paint the ground first. The heat ramp is chosen against this exact
+    // background, so the interface supplies it rather than inheriting whatever
+    // the terminal happens to use.
+    frame.render_widget(Block::default().style(theme::base()), area);
+
+    let Some(panes) = panes(area) else {
+        // Nothing meaningful fits; say so rather than draw a broken layout.
+        frame.render_widget(Paragraph::new("too small").style(theme::chrome()), area);
+        return;
+    };
+
+    draw_header(frame, app, panes.header);
+    match app.view {
+        View::Tree => draw_tree(frame, app, panes.list),
+        View::Reclaim => draw_reclaim(frame, app, panes.list),
+    }
+    if let Some(biggest) = panes.biggest {
+        draw_biggest(frame, app, biggest);
+    }
+    draw_footer(frame, app, panes.footer);
+
+    // The key reference sits under the confirmation, which is the one thing
+    // that must never be obscured.
+    if app.help {
+        draw_help(frame, area);
+    }
     if app.confirm.is_some() {
         draw_confirm(frame, app, area);
     }
@@ -257,9 +317,10 @@ fn draw_tree(frame: &mut Frame, app: &App, area: Rect) {
     let fixed = 20 + bar_width + if show_age { 6 } else { 0 };
     let name_width = inner_width.saturating_sub(fixed).max(8);
 
-    // Keep the cursor on screen without storing scroll state in the app.
-    let visible = area.height.saturating_sub(2) as usize;
-    let offset = app.selected.saturating_sub(visible.saturating_sub(1));
+    // Normalise the app's window rather than trusting it: a resize since the
+    // last keypress must not be able to scroll the cursor off screen.
+    let visible = list_rows(area);
+    let offset = crate::ui::app::scrolled(app.scroll, app.selected, rows.len(), visible);
 
     let lines: Vec<Line> = rows
         .iter()
@@ -269,6 +330,7 @@ fn draw_tree(frame: &mut Frame, app: &App, area: Rect) {
         .map(|(index, row)| {
             tree_row(
                 row,
+                app.name_of(row.id),
                 RowLayout {
                     total,
                     largest,
@@ -297,20 +359,25 @@ fn draw_tree(frame: &mut Frame, app: &App, area: Rect) {
                 format!(" {} ", relative_cwd(app)),
                 Style::default().fg(theme::PURPLE),
             ),
+            // The arrow earns its cell: with a reverse key, "by size" alone no
+            // longer says which end of the list you are looking at.
             Span::styled(
-                format!("· by {} ", app.sort.label()),
+                format!(
+                    "· by {} {} ",
+                    app.sort.label(),
+                    if app.sort_reverse { "↑" } else { "↓" }
+                ),
                 Style::default().fg(theme::COMMENT),
             ),
         ];
         // Weigh the batch here rather than only inside the modal, so the
-        // decision to press `d` is made with the total already in view.
-        if !app.marked.is_empty() {
+        // decision to press `d` is made with the total already in view. The
+        // count is what `d` would act on, not how many keys were pressed: a
+        // mark inside another mark is not a second deletion.
+        let (marked, marked_bytes) = app.marked_batch();
+        if marked > 0 {
             parts.push(Span::styled(
-                format!(
-                    "· {} marked, {} ",
-                    app.marked.len(),
-                    human_bytes(app.marked_bytes())
-                ),
+                format!("· {marked} marked, {} ", human_bytes(marked_bytes)),
                 Style::default().fg(theme::PINK),
             ));
         }
@@ -331,7 +398,11 @@ struct RowLayout {
 }
 
 /// One entry, coloured by how much of the directory it occupies.
-fn tree_row<'a>(row: &'a Row, layout: RowLayout, selected: bool) -> Line<'a> {
+///
+/// The name is passed in rather than carried by the [`Row`]: the arena owns it,
+/// and a listing that copied one string per entry was rebuilding thousands of
+/// them per frame.
+fn tree_row<'a>(row: &'a Row, name: &str, layout: RowLayout, selected: bool) -> Line<'a> {
     let RowLayout {
         total,
         largest,
@@ -376,11 +447,14 @@ fn tree_row<'a>(row: &'a Row, layout: RowLayout, selected: bool) -> Line<'a> {
         paint(name_colour)
     };
 
-    // Filled and empty halves are separate spans so the track stays quiet
-    // while the filled portion carries the heat colour.
+    // Two runs of segments: lit ones in the entry's heat colour, the rest in the
+    // same hue faded into the row's own background. A neutral grey track would
+    // have read as furniture belonging to the column; the tint keeps the whole
+    // bar one object, and blending against *this row's* ground rather than a
+    // fixed one is what keeps the unlit half visible under the cursor, where the
+    // background is lighter.
     let drawn = bar(row.bytes, largest, bar_width);
-    let filled: String = drawn.chars().filter(|c| *c != '░').collect();
-    let track: String = drawn.chars().filter(|c| *c == '░').collect();
+    let faded = theme::mix(hot, background, UNLIT_SEGMENT_WEIGHT);
 
     let mut spans = vec![
         Span::styled(marker, paint(marker_colour)),
@@ -388,8 +462,8 @@ fn tree_row<'a>(row: &'a Row, layout: RowLayout, selected: bool) -> Line<'a> {
         Span::styled("  ", paint(theme::COMMENT)),
         Span::styled(percent(row.bytes, total), paint(theme::COMMENT)),
         Span::styled("  ", paint(theme::COMMENT)),
-        Span::styled(filled, paint(hot)),
-        Span::styled(track, paint(theme::CURRENT_LINE)),
+        Span::styled(drawn.lit(), paint(hot)),
+        Span::styled(drawn.unlit(), paint(faded)),
     ];
 
     if show_age {
@@ -406,7 +480,7 @@ fn tree_row<'a>(row: &'a Row, layout: RowLayout, selected: bool) -> Line<'a> {
     }
 
     spans.push(Span::styled("  ", paint(theme::COMMENT)));
-    spans.push(Span::styled(truncate(&row.name, name_width), name_style));
+    spans.push(Span::styled(truncate(name, name_width), name_style));
     spans.push(Span::styled(suffix, paint(suffix_colour)));
     Line::from(spans)
 }
@@ -427,9 +501,9 @@ fn relative_cwd(app: &App) -> String {
 /// Known reclaimable locations, with how to reclaim each one.
 ///
 /// The instruction column is the point of this pane. Several of the biggest
-/// wins on a developer's Mac are not deletions — trashing Docker's virtual disk
+/// wins on a developer's Mac are not deletions — deleting Docker's virtual disk
 /// destroys your containers — so the recipe says what to run instead, and
-/// refuses to be marked for the Trash.
+/// refuses to be marked for deletion.
 fn draw_reclaim(frame: &mut Frame, app: &App, area: Rect) {
     if app.matching {
         // The match walks the whole tree. Say so, on a frame drawn before the
@@ -456,8 +530,13 @@ fn draw_reclaim(frame: &mut Frame, app: &App, area: Rect) {
     let name_width = 26.min(inner / 3);
     let how_width = inner.saturating_sub(name_width + 16).max(10);
 
-    let visible = area.height.saturating_sub(2) as usize;
-    let offset = app.found_selected.saturating_sub(visible.saturating_sub(1));
+    let visible = list_rows(area);
+    let offset = crate::ui::app::scrolled(
+        app.found_scroll,
+        app.found_selected,
+        app.found.len(),
+        visible,
+    );
 
     let lines: Vec<Line> = app
         .found
@@ -474,8 +553,7 @@ fn draw_reclaim(frame: &mut Frame, app: &App, area: Rect) {
             };
             let paint = |colour| Style::default().bg(background).fg(colour);
 
-            let marked = hit.nodes.iter().all(|id| app.marked.contains(id));
-            let (marker, marker_colour) = match (marked, selected) {
+            let (marker, marker_colour) = match (hit.all_marked(), selected) {
                 (true, _) => ("●", theme::PINK),
                 (false, true) => ("▍", theme::PINK),
                 _ => (" ", theme::COMMENT),
@@ -487,7 +565,7 @@ fn draw_reclaim(frame: &mut Frame, app: &App, area: Rect) {
                 hit.recipe.name.to_string()
             };
             let (how, how_colour) = match hit.recipe.reclaim {
-                Reclaim::Trash => ("safe to trash".to_string(), theme::GREEN),
+                Reclaim::Delete => ("safe to delete".to_string(), theme::GREEN),
                 Reclaim::Command(command) => (command.to_string(), theme::ORANGE),
             };
 
@@ -523,14 +601,11 @@ fn draw_reclaim(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(theme::COMMENT),
         ),
     ];
-    if !app.marked.is_empty() {
+    let (marked, marked_bytes) = app.marked_batch();
+    if marked > 0 {
         // Without this the pane gave no sign of what `d` was about to act on.
         title.push(Span::styled(
-            format!(
-                "· {} marked, {} ",
-                app.marked.len(),
-                human_bytes(app.marked_bytes())
-            ),
+            format!("· {marked} marked, {} ", human_bytes(marked_bytes)),
             Style::default().fg(theme::PINK),
         ));
     }
@@ -550,16 +625,13 @@ fn draw_reclaim(frame: &mut Frame, app: &App, area: Rect) {
 fn draw_biggest(frame: &mut Frame, app: &App, area: Rect) {
     let width = area.width.saturating_sub(14) as usize;
     let lines: Vec<Line> = app
-        .state
-        .stats
-        .top
-        .snapshot()
-        .into_iter()
+        .biggest()
+        .iter()
         .take(area.height.saturating_sub(2) as usize)
         .map(|(bytes, path)| {
             let shown = path
                 .strip_prefix(&app.state.root_path)
-                .unwrap_or(&path)
+                .unwrap_or(path)
                 .display()
                 .to_string();
             let shown = truncate(&shown, width);
@@ -568,7 +640,7 @@ fn draw_biggest(frame: &mut Frame, app: &App, area: Rect) {
             let split = shown.rfind('/').map(|i| i + 1).unwrap_or(0);
             Line::from(vec![
                 Span::styled(
-                    format!("{:>9}", human_bytes(bytes)),
+                    format!("{:>9}", human_bytes(*bytes)),
                     Style::default().bg(theme::BACKGROUND).fg(theme::ORANGE),
                 ),
                 Span::styled("  ", Style::default().bg(theme::BACKGROUND)),
@@ -592,6 +664,29 @@ fn draw_biggest(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+    // A deletion in flight outranks everything else the footer could say: it is
+    // the one thing the user is waiting on, and a batch of build directories
+    // takes long enough that silence reads as a hang.
+    if let Some(progress) = app.removal_progress() {
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" {progress}"),
+                Style::default()
+                    .bg(theme::BACKGROUND)
+                    .fg(theme::RED)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            // Said plainly, because the keys that stop everything else in this
+            // interface do not stop this.
+            Span::styled(
+                " · cannot be cancelled",
+                Style::default().bg(theme::BACKGROUND).fg(theme::COMMENT),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line).style(theme::base()), area);
+        return;
+    }
+
     // In the reclaim list the note explains *why* an entry is safe, which is
     // more use than a key reminder.
     if app.status.is_none()
@@ -622,49 +717,148 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
                 .fg(theme::YELLOW)
                 .add_modifier(Modifier::BOLD),
         ),
-        None => {
-            const KEYS: [(&str, &str); 8] = [
-                ("↵", "enter"),
-                ("⌫", "up"),
-                ("d", "trash"),
-                ("space", "mark"),
-                ("s", "sort"),
-                ("r", "rescan"),
-                ("c", "reclaim"),
-                ("/", "filter"),
-            ];
-            let mut spans = vec![Span::styled(" ", Style::default().bg(theme::BACKGROUND))];
-            for (key, action) in KEYS {
-                spans.push(Span::styled(
-                    key,
-                    Style::default().bg(theme::BACKGROUND).fg(theme::PINK),
-                ));
-                spans.push(Span::styled(
-                    format!(" {action}  "),
-                    Style::default().bg(theme::BACKGROUND).fg(theme::COMMENT),
-                ));
-            }
-            spans.push(Span::styled(
-                "q",
-                Style::default().bg(theme::BACKGROUND).fg(theme::PINK),
-            ));
-            spans.push(Span::styled(
-                " quit",
-                Style::default().bg(theme::BACKGROUND).fg(theme::COMMENT),
-            ));
-            Line::from(spans)
-        }
+        None => Line::from(key_hints(area.width as usize)),
     };
     frame.render_widget(Paragraph::new(line).style(theme::base()), area);
 }
 
+/// The key reference, in priority order.
+///
+/// More keys than a narrow terminal can hold, so the order is the answer: the
+/// footer takes as many as fit and stops. Navigation and the two destructive
+/// keys come first because those are the ones you cannot guess.
+const KEYS: [(&str, &str); 12] = [
+    // First because it is the answer to everything this line cannot fit: the
+    // overlay lists the aliases, the jumps and the page keys in full.
+    ("?", "keys"),
+    ("↵", "enter"),
+    ("⌫", "up"),
+    ("space", "mark"),
+    ("d", "delete"),
+    ("y", "copy"),
+    ("o", "finder"),
+    ("s", "sort"),
+    ("/", "filter"),
+    ("c", "reclaim"),
+    ("r", "rescan"),
+    ("q", "quit"),
+];
+
+/// Lay out as many key hints as `width` cells will hold.
+///
+/// Dropping whole hints rather than letting the line run off the edge: a
+/// half-written `recl` is worse than no hint at all, and it is the last few —
+/// the ones a user is least likely to need spelled out — that go.
+fn key_hints(width: usize) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(" ", Style::default().bg(theme::BACKGROUND))];
+    let mut used = 1usize;
+    for (key, action) in KEYS {
+        // key, a space, the action, and two cells of gap after it.
+        let cost = key.chars().count() + action.chars().count() + 3;
+        if used + cost > width {
+            break;
+        }
+        used += cost;
+        spans.push(Span::styled(
+            key,
+            Style::default().bg(theme::BACKGROUND).fg(theme::PINK),
+        ));
+        spans.push(Span::styled(
+            format!(" {action}  "),
+            Style::default().bg(theme::BACKGROUND).fg(theme::COMMENT),
+        ));
+    }
+    spans
+}
+
+/// Every binding, in two columns: the keys you reach for constantly on the
+/// left, the jumps and the occasional ones on the right.
+///
+/// This is where the aliases live. The footer has one row and spends it on the
+/// keys you cannot guess; `j`, `k`, `m`, the page keys and `ctrl+d` are only
+/// guessable if someone tells you, and this is the telling. An empty row is a
+/// gap between groups.
+const HELP: [(&str, &str, &str, &str); 12] = [
+    ("j  ↓", "down a row", "g  home", "first row"),
+    ("k  ↑", "up a row", "G  end", "last row"),
+    ("↵  →", "into the directory", "pgdn", "down a page"),
+    ("⌫  ←", "back out of it", "pgup", "up a page"),
+    ("", "", "", ""),
+    ("space  m", "mark", "esc", "clear filter, then marks"),
+    ("d", "delete for good", "ctrl+d", "delete, no confirming"),
+    ("y", "copy the path", "o", "reveal in the Finder"),
+    ("", "", "", ""),
+    ("s", "sort: size, name, age", "S", "reverse the sort"),
+    ("/", "filter", "c", "reclaimable locations"),
+    ("r", "rescan", "q", "quit"),
+];
+
+/// Key column, action column, key column. The last action takes what is left.
+const HELP_COLUMNS: [usize; 3] = [10, 22, 9];
+
+/// Widest the overlay grows, and what the columns above add up to.
+const HELP_WIDTH: u16 = 69;
+
+/// The key reference, in full, over the top of everything.
+///
+/// Worth a whole overlay rather than more footer: the footer is one row that has
+/// to fit an 80-column terminal, and the keys someone needs when they are lost
+/// are precisely the ones it drops first.
+fn draw_help(frame: &mut Frame, area: Rect) {
+    let quiet = Style::default().bg(theme::BACKGROUND).fg(theme::COMMENT);
+    let loud = Style::default().bg(theme::BACKGROUND).fg(theme::FOREGROUND);
+    let keys = Style::default().bg(theme::BACKGROUND).fg(theme::PINK);
+
+    let mut body: Vec<Line> = HELP
+        .iter()
+        .map(|(key, action, other, other_action)| {
+            Line::from(vec![
+                Span::styled(" ", quiet),
+                Span::styled(format!("{key:<width$}", width = HELP_COLUMNS[0]), keys),
+                Span::styled(format!("{action:<width$}", width = HELP_COLUMNS[1]), loud),
+                Span::styled(format!("{other:<width$}", width = HELP_COLUMNS[2]), keys),
+                Span::styled((*other_action).to_string(), loud),
+            ])
+        })
+        .collect();
+    body.push(Line::from(""));
+    body.push(Line::styled(" ? or esc to close", quiet));
+
+    let width = area.width.saturating_sub(4).min(HELP_WIDTH);
+    let height = (body.len() as u16 + 2).min(area.height);
+    let modal = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+
+    frame.render_widget(Clear, modal);
+    frame.render_widget(
+        Paragraph::new(body).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().bg(theme::BACKGROUND).fg(theme::PURPLE))
+                .style(theme::base())
+                .title(Line::from(Span::styled(
+                    " keys ",
+                    Style::default()
+                        .fg(theme::PINK)
+                        .add_modifier(Modifier::BOLD),
+                ))),
+        ),
+        modal,
+    );
+}
+
 /// Content rows the modal needs: the listed items, the overflow and skipped
-/// notes, the total, and the four rows of prompt and keys.
+/// notes, the total, and the five rows of prompt and keys.
 fn body_height(confirm: &crate::ui::app::Confirm) -> u16 {
     let listed = confirm.targets.len().min(3) as u16;
     let overflow = u16::from(confirm.targets.len() > 3);
     let skipped = u16::from(!confirm.skipped.is_empty());
-    listed + overflow + skipped + 6
+    listed + overflow + skipped + 7
 }
 
 fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
@@ -721,11 +915,16 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
                 human_bytes(confirm.bytes()),
                 Style::default().bg(theme::BACKGROUND).fg(theme::RED),
             ),
+            // "deleted for good" rather than a euphemism: there is no Trash to
+            // fish this back out of, and the box is the last place to say so.
             Span::styled(
                 if confirm.targets.len() == 1 {
-                    " moves to the Trash".to_string()
+                    " goes for good — not recoverable".to_string()
                 } else {
-                    format!(" across {} items moves to the Trash", confirm.targets.len())
+                    format!(
+                        " across {} items goes for good — not recoverable",
+                        confirm.targets.len()
+                    )
                 },
                 quiet,
             ),
@@ -734,7 +933,7 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
         Line::from(vec![
             Span::styled("type ", quiet),
             Span::styled(
-                confirm.required.clone(),
+                crate::ui::app::Confirm::REQUIRED,
                 Style::default().bg(theme::BACKGROUND).fg(theme::PINK),
             ),
             Span::styled(" to confirm", quiet),
@@ -760,6 +959,8 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
             },
             quiet,
         ),
+        // Where it is worth knowing: the box is what ctrl+d skips.
+        Line::styled("ctrl+d deletes without this box", quiet),
     ]);
 
     let border = if armed { theme::GREEN } else { theme::RED };
@@ -772,7 +973,7 @@ fn draw_confirm(frame: &mut Frame, app: &App, area: Rect) {
                 .border_style(Style::default().bg(theme::BACKGROUND).fg(border))
                 .style(theme::base())
                 .title(Line::from(Span::styled(
-                    " Move to Trash ",
+                    " Delete for good ",
                     Style::default().fg(border).add_modifier(Modifier::BOLD),
                 ))),
         ),
@@ -809,6 +1010,13 @@ mod tests {
 
     fn app_over(fx: &Fixture) -> App {
         App::new(scan_blocking(fx.root(), 4).unwrap())
+    }
+
+    /// The name on the last row of the tree, which is what the scrolling tests
+    /// look for on screen.
+    fn last_row_name(app: &App) -> String {
+        let id = app.rows().last().unwrap().id;
+        app.name_of(id).to_string()
     }
 
     /// Decimal, matching what the tool now prints.
@@ -1082,7 +1290,7 @@ mod tests {
 
         let screen = rendered(&app, 100, 24).join("\n");
 
-        assert!(screen.contains("Move to Trash"), "{screen}");
+        assert!(screen.contains("Delete for good"), "{screen}");
         assert!(
             screen.contains("a.txt"),
             "the modal must name what is about to go:\n{screen}"
@@ -1180,6 +1388,29 @@ mod tests {
     }
 
     #[test]
+    fn the_key_reference_comes_back_once_a_status_message_lapses() {
+        let fx = Fixture::build();
+        let mut app = app_over(&fx);
+        app.on_key(KeyCode::Char('d'));
+        app.on_key(KeyCode::Esc);
+
+        let screen = rendered(&app, 100, 24).join("\n");
+        assert!(screen.contains("cancelled"), "{screen}");
+        assert!(
+            !screen.contains("space mark"),
+            "the note owns the footer while it is up"
+        );
+
+        app.expire_status(std::time::Instant::now() + crate::ui::app::STATUS_TTL);
+
+        let screen = rendered(&app, 100, 24).join("\n");
+        assert!(
+            screen.contains("space mark"),
+            "the keys have to return, not be lost for the session:\n{screen}"
+        );
+    }
+
+    #[test]
     fn the_footer_advertises_the_mark_key() {
         let fx = Fixture::build();
         let app = app_over(&fx);
@@ -1187,6 +1418,263 @@ mod tests {
         let screen = rendered(&app, 100, 24).join("\n");
 
         assert!(screen.contains("space mark"), "{screen}");
+    }
+
+    #[test]
+    fn the_footer_points_at_the_overlay_that_holds_the_rest_of_the_keys() {
+        let fx = Fixture::build();
+        let app = app_over(&fx);
+
+        // Narrow enough that most hints are dropped: this one must not be.
+        let screen = rendered(&app, 30, 24).join("\n");
+
+        assert!(screen.contains("? keys"), "{screen}");
+    }
+
+    #[test]
+    fn the_key_reference_lists_what_the_footer_cannot_fit() {
+        let fx = Fixture::build();
+        let mut app = app_over(&fx);
+        app.on_key(KeyCode::Char('?'));
+
+        let screen = rendered(&app, 100, 30).join("\n");
+
+        for key in ["j", "pgdn", "ctrl+d", "esc", "S", "g", "G"] {
+            assert!(
+                screen.contains(key),
+                "no {key:?} in the reference:\n{screen}"
+            );
+        }
+        assert!(screen.contains("reverse the sort"), "{screen}");
+        assert!(screen.contains("esc to close"), "{screen}");
+
+        app.on_key(KeyCode::Esc);
+        let screen = rendered(&app, 100, 30).join("\n");
+        assert!(!screen.contains("esc to close"), "{screen}");
+    }
+
+    #[test]
+    fn the_confirmation_stays_on_top_of_the_key_reference() {
+        let fx = Fixture::build();
+        let mut app = app_over(&fx);
+        app.on_key(KeyCode::Char('d'));
+        assert!(app.confirm.is_some());
+        // Not reachable by keyboard — the confirmation swallows `?` — but the
+        // draw order is what makes that true, so it is worth pinning down.
+        app.help = true;
+
+        let screen = rendered(&app, 100, 30).join("\n");
+
+        assert!(screen.contains("Delete for good"), "{screen}");
+        assert!(
+            !screen.contains("reverse the sort"),
+            "the reference must not be readable through the box:\n{screen}"
+        );
+    }
+
+    /// The cells of one rendered row, so a test can ask about colour and not
+    /// just about characters.
+    fn row_cells(
+        app: &App,
+        width: u16,
+        height: u16,
+        containing: &str,
+    ) -> Vec<ratatui::buffer::Cell> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let y = text_lines(&buffer)
+            .iter()
+            .position(|line| line.contains(containing))
+            .unwrap_or_else(|| panic!("no row containing {containing:?}"));
+        (0..width).map(|x| buffer[(x, y as u16)].clone()).collect()
+    }
+
+    /// The cells of a row's bar, split into lit and unlit segments.
+    fn segments_of(
+        cells: &[ratatui::buffer::Cell],
+    ) -> (Vec<&ratatui::buffer::Cell>, Vec<&ratatui::buffer::Cell>) {
+        let of = |glyph: char| -> Vec<&ratatui::buffer::Cell> {
+            cells
+                .iter()
+                .filter(|cell| cell.symbol() == glyph.to_string())
+                .collect()
+        };
+        (
+            of(crate::ui::format::Bar::LIT),
+            of(crate::ui::format::Bar::UNLIT),
+        )
+    }
+
+    #[test]
+    fn a_bar_is_drawn_as_segments_rather_than_one_solid_block() {
+        let fx = Fixture::build();
+        let app = app_over(&fx);
+
+        // Anything but the largest sibling has unlit segments to draw.
+        let cells = row_cells(&app, 100, 24, "sub");
+        let (lit, unlit) = segments_of(&cells);
+
+        assert!(!lit.is_empty(), "some of the bar is reached");
+        assert!(!unlit.is_empty(), "and the rest of it is still drawn");
+        assert!(
+            !cells.iter().any(|cell| cell.symbol() == "░"),
+            "the dithered track is what this replaced"
+        );
+    }
+
+    #[test]
+    fn an_unlit_segment_is_the_entrys_own_colour_faded_into_its_row() {
+        let fx = Fixture::build();
+        let app = app_over(&fx);
+
+        let cells = row_cells(&app, 100, 24, "sub");
+        let (lit, unlit) = segments_of(&cells);
+        let hot = lit[0].fg;
+        let faded = unlit[0].fg;
+
+        assert_ne!(faded, hot, "the unlit part has to read as unlit");
+        assert_ne!(faded, unlit[0].bg, "and still be visible at all");
+        assert_ne!(
+            faded,
+            theme::CURRENT_LINE,
+            "a neutral grey would belong to the column rather than the entry"
+        );
+    }
+
+    #[test]
+    fn the_unlit_segments_stay_visible_on_the_row_under_the_cursor() {
+        // The tint is mixed against the row's own background, and the row under
+        // the cursor has a lighter one: mixed against the wrong ground, the
+        // unlit half of the bar vanished exactly where someone is looking.
+        let fx = Fixture::build();
+        let mut app = app_over(&fx);
+        app.on_key(KeyCode::Down);
+        let name = app.name_of(app.selected_row().unwrap().id).to_string();
+
+        let cells = row_cells(&app, 100, 24, &name);
+        let (_, unlit) = segments_of(&cells);
+
+        assert!(!unlit.is_empty(), "expected unlit segments on {name}");
+        for cell in unlit {
+            assert_eq!(cell.bg, theme::CURRENT_LINE, "this is the selected row");
+            assert_ne!(cell.fg, cell.bg, "and its segments must still be there");
+        }
+    }
+
+    #[test]
+    fn the_title_says_which_way_round_the_sort_is() {
+        let fx = Fixture::build();
+        let mut app = app_over(&fx);
+
+        assert!(rendered(&app, 100, 24).join("\n").contains("by size ↓"));
+
+        app.on_key(KeyCode::Char('S'));
+
+        assert!(rendered(&app, 100, 24).join("\n").contains("by size ↑"));
+    }
+
+    /// Rows the tree pane actually drew. Every row carries a percentage and
+    /// nothing else on screen does.
+    fn drawn_rows(screen: &[String]) -> usize {
+        screen.iter().filter(|line| line.contains('%')).count()
+    }
+
+    #[test]
+    fn the_pane_draws_as_many_rows_as_the_app_is_told_it_can() {
+        // The figure the app pages and scrolls by has to be the figure the
+        // renderer honours, or a page key moves by the wrong amount.
+        let fx = Fixture::build();
+        let app = app_over(&fx);
+        let total = app.rows().len();
+
+        for height in [10u16, 12, 16, 19, 24, 40] {
+            let promised = visible_rows(Size { width: 100, height }).min(total);
+            assert_eq!(
+                drawn_rows(&rendered(&app, 100, height)),
+                promised,
+                "at height {height}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scrolled_pane_still_shows_what_is_below_the_cursor() {
+        let fx = Fixture::build();
+        let mut app = app_over(&fx);
+
+        // Four visible rows over five entries, cursor on the fourth: the old
+        // viewport pinned it to the bottom row and hid the fifth.
+        let height = 12;
+        assert_eq!(visible_rows(Size { width: 100, height }), 4);
+        let last = last_row_name(&app);
+        app.set_viewport(4);
+        app.on_key(KeyCode::Down);
+        app.on_key(KeyCode::Down);
+        app.on_key(KeyCode::Down);
+        assert_eq!(app.selected, 3);
+
+        let screen = rendered(&app, 100, height).join("\n");
+
+        assert!(
+            screen.contains(&last),
+            "the row below the cursor is off screen:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn the_last_row_can_be_reached_and_is_drawn_at_the_bottom() {
+        let fx = Fixture::build();
+        let mut app = app_over(&fx);
+        app.set_viewport(4);
+        app.on_key(KeyCode::Char('G'));
+
+        let screen = rendered(&app, 100, 12);
+        let last = last_row_name(&app);
+
+        assert!(
+            screen.iter().any(|line| line.contains(&last)),
+            "{}",
+            screen.join("\n")
+        );
+        assert_eq!(drawn_rows(&screen), 4, "a full pane, no blank rows");
+    }
+
+    #[test]
+    fn the_footer_offers_the_keys_that_get_a_path_out_of_the_tool() {
+        let fx = Fixture::build();
+        let app = app_over(&fx);
+
+        let screen = rendered(&app, 100, 24).join("\n");
+
+        assert!(screen.contains("y copy"), "{screen}");
+        assert!(screen.contains("o finder"), "{screen}");
+    }
+
+    #[test]
+    fn key_hints_drop_whole_entries_rather_than_running_off_the_edge() {
+        for width in [0usize, 1, 9, 24, 40, 80, 100, 200] {
+            let rendered: String = key_hints(width)
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert!(
+                rendered.chars().count() <= width.max(1),
+                "{width} cells produced {rendered:?}"
+            );
+            assert!(
+                !rendered.contains("recl") || rendered.contains("reclaim"),
+                "a hint was cut in half at {width}: {rendered:?}"
+            );
+        }
+
+        // Widest first: the ones you cannot guess must survive a narrow footer.
+        let narrow: String = key_hints(24)
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(narrow.contains("↵ enter"), "{narrow:?}");
+        assert!(!narrow.contains("rescan"), "{narrow:?}");
     }
 
     #[test]

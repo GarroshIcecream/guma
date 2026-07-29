@@ -20,42 +20,79 @@ pub fn human_bytes(bytes: u64) -> String {
     format!("{value:.1}{}", UNITS[unit])
 }
 
-/// Render a proportional bar `width` cells wide, to eighth-cell precision.
+/// A segmented bar: so many lit segments, so many unlit ones after them.
 ///
-/// Whole cells alone are too coarse here: a directory holding a fiftieth of its
-/// parent rounds to zero cells and becomes indistinguishable from an empty one.
-/// The partial block makes "small" and "nothing" look different, which is the
-/// distinction a person scanning the list actually needs.
-pub fn bar(value: u64, total: u64, width: usize) -> String {
-    const EIGHTHS: [char; 8] = ['\u{2588}', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
-    const TRACK: char = '░';
+/// Segments rather than one continuous block because a row of discrete marks can
+/// be *counted* at a glance — eight of eighteen — where the eye can only judge a
+/// solid bar's length against its neighbours. The two runs are handed back
+/// separately so the drawing code can colour them without having to know which
+/// characters this module happens to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bar {
+    /// Segments the value reaches.
+    pub lit: usize,
+    /// Segments after it, drawn but unlit.
+    pub unlit: usize,
+}
 
-    if width == 0 {
-        return String::new();
+impl Bar {
+    /// A lit segment: three quarters of a cell, so the eighth of empty space on
+    /// either side of it separates it from its neighbours.
+    pub const LIT: char = '▋';
+
+    /// An unlit segment. Narrower as well as paler — the colour does most of the
+    /// work, but a bar has to stay readable where colour is lost: a monochrome
+    /// terminal, a screenshot pasted into a ticket, this project's own tests.
+    pub const UNLIT: char = '▎';
+
+    pub fn lit(&self) -> String {
+        Bar::LIT.to_string().repeat(self.lit)
     }
-    let cells = if total == 0 {
+
+    pub fn unlit(&self) -> String {
+        Bar::UNLIT.to_string().repeat(self.unlit)
+    }
+
+    /// Cells the bar occupies, which is the width it was asked for.
+    pub fn segments(&self) -> usize {
+        self.lit + self.unlit
+    }
+}
+
+/// Written out the way it is drawn, minus the colour.
+impl std::fmt::Display for Bar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.lit())?;
+        f.write_str(&self.unlit())
+    }
+}
+
+/// Light `width` segments in proportion to `value`'s share of `total`.
+///
+/// Rounded to whole segments — that is the point of segments — with one
+/// exception: anything above zero lights at least one. A disk analyser is mostly
+/// long tail, and a directory holding a thousandth of its parent that showed no
+/// lit segment at all would be indistinguishable from an empty one, which is a
+/// different answer to the question being asked.
+pub fn bar(value: u64, total: u64, width: usize) -> Bar {
+    if width == 0 {
+        return Bar { lit: 0, unlit: 0 };
+    }
+    let share = if total == 0 {
         0.0
     } else {
-        (value as f64 / total as f64 * width as f64).clamp(0.0, width as f64)
+        (value as f64 / total as f64).clamp(0.0, 1.0)
     };
 
-    let mut full = cells.floor() as usize;
-    let mut eighths = ((cells - full as f64) * 8.0).round() as usize;
-    if eighths >= 8 {
-        full += 1;
-        eighths = 0;
+    let mut lit = (share * width as f64).round() as usize;
+    if lit == 0 && value > 0 && total > 0 {
+        lit = 1;
     }
-    full = full.min(width);
-
-    let mut out = String::with_capacity(width * 3);
-    out.extend(std::iter::repeat_n(EIGHTHS[0], full));
-    if eighths > 0 && full < width {
-        out.push(EIGHTHS[eighths]);
-        out.extend(std::iter::repeat_n(TRACK, width - full - 1));
-    } else {
-        out.extend(std::iter::repeat_n(TRACK, width - full));
+    let lit = lit.min(width);
+    Bar {
+        lit,
+        unlit: width - lit,
     }
-    out
 }
 
 /// A share of a whole, as a percentage that fits a four-cell column.
@@ -233,32 +270,33 @@ mod tests {
     }
 
     #[test]
-    fn bar_fills_in_proportion_to_the_total() {
-        assert_eq!(bar(0, 100, 4), "░░░░");
-        assert_eq!(bar(100, 100, 4), "████");
-        assert_eq!(bar(50, 100, 4), "██░░");
+    fn bar_lights_segments_in_proportion_to_the_total() {
+        assert_eq!(bar(0, 100, 4), Bar { lit: 0, unlit: 4 });
+        assert_eq!(bar(100, 100, 4), Bar { lit: 4, unlit: 0 });
+        assert_eq!(bar(50, 100, 4), Bar { lit: 2, unlit: 2 });
+        assert_eq!(bar(50, 100, 4).to_string(), "▋▋▎▎");
     }
 
     #[test]
-    fn bar_shows_a_partial_cell_rather_than_rounding_small_entries_to_nothing() {
-        let tiny = bar(1, 100, 10);
+    fn anything_at_all_lights_a_segment() {
+        // The long tail is most of what a disk analyser lists: a thousandth of
+        // the directory is still a thing that exists, and an unlit row of
+        // segments would say it is not there at all.
+        let sliver = bar(1, 100_000, 18);
 
-        assert_eq!(tiny.chars().count(), 10, "the bar must fill its column");
-        assert_eq!(
-            tiny.chars().next(),
-            Some('▏'),
-            "a hundredth of the total should still be visible: {tiny:?}"
-        );
-        assert_ne!(tiny, bar(0, 100, 10), "small must not look like empty");
+        assert_eq!(sliver.lit, 1, "rounded to nothing, shown anyway");
+        assert_eq!(bar(0, 100_000, 18).lit, 0, "zero is still zero");
     }
 
     #[test]
     fn bar_keeps_its_width_at_every_fraction() {
         for value in 0..=100u64 {
+            let drawn = bar(value, 100, 7);
+            assert_eq!(drawn.segments(), 7, "width drifted at {value}%");
             assert_eq!(
-                bar(value, 100, 7).chars().count(),
+                drawn.to_string().chars().count(),
                 7,
-                "width drifted at {value}%"
+                "and the cells it draws have to match: {drawn}"
             );
         }
     }
@@ -279,12 +317,12 @@ mod tests {
 
     #[test]
     fn bar_of_a_zero_total_is_empty_rather_than_a_division_by_zero() {
-        assert_eq!(bar(0, 0, 3), "░░░");
+        assert_eq!(bar(0, 0, 3), Bar { lit: 0, unlit: 3 });
     }
 
     #[test]
     fn bar_never_exceeds_its_width_even_when_value_exceeds_total() {
-        assert_eq!(bar(500, 100, 4), "████");
+        assert_eq!(bar(500, 100, 4), Bar { lit: 4, unlit: 0 });
     }
 
     #[test]
