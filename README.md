@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/guma-logo.png" alt="guma" width="320">
+<img src="assets/guma-logo.png" alt="guma" width="400">
 
 **A parallel disk analyser for macOS, for when "System Data" is 170 GB and About This Mac won't say why.**
 
