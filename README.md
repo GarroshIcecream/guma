@@ -2,27 +2,12 @@
 
 **A parallel disk analyser for macOS, for when "System Data" is 170 GB and About This Mac won't say why.**
 
+<a href="https://github.com/GarroshIcecream/guma/releases/latest"><img src="https://img.shields.io/github/v/release/GarroshIcecream/guma?label=release&color=blue" alt="Latest release"></a>
 <a href="https://github.com/GarroshIcecream/guma/actions/workflows/ci.yml"><img src="https://github.com/GarroshIcecream/guma/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 <img src="https://img.shields.io/badge/platform-macOS-lightgrey.svg" alt="Platform: macOS">
 
-```
-╭ guma · /Users/adam/Library/Caches ─────────────────────────────────────────╮
-│● done     424,376 files · 43,564 dirs · 3.9s                               │
-│46.2G scanned · volume 361.2G used · 108.9G free                            │
-│373.8G of 494.4G used on disk · 120.6G free                                 │
-╰────────────────────────────────────────────────────────────────────────────╯
-╭ . · by size ↓ ─────────────────────────────────────────────────────────────╮
-│▍    11.3G   25%  ▋▋▋▋▋▋▋▋▋▋▋▋▋▋▋▋▋▋    0d  Homebrew/                       │
-│      5.3G   11%  ▋▋▋▋▋▋▋▋▎▎▎▎▎▎▎▎▎▎    0d  pip/                            │
-│      3.5G    8%  ▋▋▋▋▋▋▎▎▎▎▎▎▎▎▎▎▎▎    0d  com.spotify.client/             │
-│      3.3G    7%  ▋▋▋▋▋▎▎▎▎▎▎▎▎▎▎▎▎▎   3mo  Yarn/                           │
-│      2.7G    6%  ▋▋▋▋▎▎▎▎▎▎▎▎▎▎▎▎▎▎   8mo  com.docker.docker/              │
-╰────────────────────────────────────────────────────────────────────────────╯
- ? keys  ↵ enter  ⌫ up  space mark  d delete  y copy  o finder  s sort
-```
-
-
+![](docs/demo.gif)
 
 ## Install
 
