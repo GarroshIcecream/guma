@@ -1,4 +1,6 @@
-# guma
+<div align="center">
+
+<img src="assets/guma-logo.png" alt="guma" width="320">
 
 **A parallel disk analyser for macOS, for when "System Data" is 170 GB and About This Mac won't say why.**
 
@@ -6,6 +8,8 @@
 <a href="https://github.com/GarroshIcecream/guma/actions/workflows/ci.yml"><img src="https://github.com/GarroshIcecream/guma/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 <img src="https://img.shields.io/badge/platform-macOS-lightgrey.svg" alt="Platform: macOS">
+
+</div>
 
 ![](docs/demo.gif)
 
